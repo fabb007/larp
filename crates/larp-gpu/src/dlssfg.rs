@@ -1471,6 +1471,9 @@ impl Presenting {
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
+/// The card's memory frame generation is given room for ([`make_feature`]).
+const FG_ROOM: u64 = 384 << 20;
+
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
@@ -1481,6 +1484,24 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             host.log_video_memory(when);
         }
     };
+    // Not where the card's memory is full: what the feature takes (its
+    // context and the textures of the generated frames, some hundreds of
+    // MB at 1080p) would go past the card's budget, and the system would
+    // move the excess to the PC's memory, every frame then waiting on it.
+    // `LARP_FG_VRAM_GUARD=0` makes it anyway.
+    if let Some(f) = crate::cardmem::figures()
+        && f.used.saturating_add(FG_ROOM) > f.budget
+        && !std::env::var("LARP_FG_VRAM_GUARD").is_ok_and(|v| v.trim() == "0")
+    {
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            room_mb = FG_ROOM >> 20,
+            "frame generation: not made, the card's memory has not the room for it (lower the texture detail or the \
+             upscaler's render size, then turn it off and on again; LARP_FG_VRAM_GUARD=0 makes it anyway)"
+        );
+        return None;
+    }
     memory("right before the frame generation feature is made");
     let of = match made.generator {
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
