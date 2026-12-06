@@ -1825,6 +1825,18 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// Physical memory free, and the commit charge and its limit, in bytes
+/// (zeros where unknown).
+fn system_memory() -> (u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    // SAFETY: `dwLength` is the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
+        return (0, 0, 0);
+    }
+    (mem.ullAvailPhys, mem.ullTotalPageFile.saturating_sub(mem.ullAvailPageFile), mem.ullTotalPageFile)
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
@@ -1859,6 +1871,25 @@ pub(crate) fn memory_line() {
         waiting,
         crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
     );
+    // The card's memory and the PC's, every build: a card whose own memory
+    // is past its budget has the system move the rest to the PC's memory,
+    // and frames then take the GPU hundreds of ms (a 6 GB laptop card at a
+    // 640x360 render: 120-180 ms on the GPU), which no other line names.
+    if let Some([budget, used, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
+        let (ram_free, commit_used, commit_limit) = system_memory();
+        tracing::info!(
+            "  card memory: {} MB in use of the card's {} MB budget{}; {} MB of the PC's memory in use by the card (of \
+             {} MB it may take); PC: {} MB of RAM free, {} MB committed of {} MB (RAM and page file)",
+            used >> 20,
+            budget >> 20,
+            if used > budget { " (OVER: the excess is moved to the PC's memory)" } else { "" },
+            shared_used >> 20,
+            shared_budget >> 20,
+            ram_free >> 20,
+            commit_used >> 20,
+            commit_limit >> 20,
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
