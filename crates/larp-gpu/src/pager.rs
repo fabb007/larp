@@ -175,7 +175,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// staying near the 2500 MB the setup guide recommends there, and never
+/// under that ([`AUTO_STREAM_FLOOR`]).
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
@@ -184,8 +185,19 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    ((process_budget.min(physical) / 3) & !0xFFFF).max(AUTO_STREAM_FLOOR)
 }
+
+/// The least auto budget ([`auto_stream_budget`]). A third of a 6 GB
+/// laptop card's 5,233 MB budget is 1,744 MB: the title's tile heap, which
+/// that budget sizes, filled to the last MB in a mission's pre-stream
+/// (1,096 requests waiting), textures stayed blurred, characters and a
+/// whole interior did not load, and the title stopped at its assertion
+/// (`+0x2279daa`, its crash report: "TileHeap: used (1744Mb) - total
+/// (1744Mb)"); the same with 1,500 MB asked. 2,500 MB is what the setup
+/// guide gives 6 to 8 GB cards; past the card's budget the system moves the
+/// excess to the PC's memory, which is slower but does not stop the title.
+const AUTO_STREAM_FLOOR: u64 = (2500 << 20) & !0xFFFF;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -1308,7 +1320,9 @@ mod tests {
         // No ask: a third of the smaller of process budget and the adapter's
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_STREAM_FLOOR);
+        // A 6 GB laptop card: never under the floor.
+        assert_eq!(auto_stream_budget(0, 5233 * MIB, 6001 * MIB), AUTO_STREAM_FLOOR);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
