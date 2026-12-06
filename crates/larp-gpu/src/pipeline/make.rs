@@ -733,16 +733,42 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// The wait budget a PC gets when `LARP_PIPELINE_WAIT_MS` is unset: 8 ms
+/// with 16 GiB of RAM or less, none above.
+///
+/// After the menu's hold, graphics pipelines nothing drew are released and
+/// made again from their blob at their first draw, on the drawing thread.
+/// With 16 GiB, the page file holds part of the process and that making
+/// takes seconds: one run on a 16 GiB laptop waited 0.3 to 4.6 s for 16
+/// mesh pipelines in 14 minutes of play, the whole picture frozen each
+/// time. With the budget, a worker makes it and the draw is dropped for a
+/// frame or two instead (once per pipeline, never one of
+/// [`Pending::lasting`]).
+const LOW_RAM_WAIT_BUDGET_MS: u64 = 8;
+
+fn default_wait_budget(ram_gib: Option<u64>) -> Option<Duration> {
+    ram_gib.filter(|&gib| gib <= 16).map(|_| Duration::from_millis(LOW_RAM_WAIT_BUDGET_MS))
+}
+
+/// Per-frame wait budget for non-lasting graphics pipelines:
+/// `LARP_PIPELINE_WAIT_MS=<ms>` (`0`: none, every draw waits in full), or
+/// unset, [`default_wait_budget`].
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let (budget, source) = match std::env::var("LARP_PIPELINE_WAIT_MS") {
+            Ok(raw) => (parse_wait_budget(Some(&raw)), "LARP_PIPELINE_WAIT_MS"),
+            Err(_) => (
+                default_wait_budget(total_ram_gib()),
+                "16 GiB of RAM or less (LARP_PIPELINE_WAIT_MS=0 turns it off)",
+            ),
+        };
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                source,
+                "pipelines: a draw whose graphics pipeline is not made yet waits at most this per frame, a worker \
+                 makes it meanwhile"
             );
         }
         budget
@@ -2819,6 +2845,15 @@ mod tests {
         assert!(!parse_raise_in_hold(Some("")));
         assert!(!parse_raise_in_hold(Some("other")));
         assert!(!raised_now(true, parse_raise_in_hold(None)));
+    }
+
+    #[test]
+    fn the_wait_budget_is_8_ms_by_default_on_16_gib_pcs() {
+        assert_eq!(default_wait_budget(Some(15)), Some(Duration::from_millis(8)));
+        assert_eq!(default_wait_budget(Some(16)), Some(Duration::from_millis(8)));
+        assert_eq!(default_wait_budget(Some(31)), None);
+        assert_eq!(default_wait_budget(None), None);
+        assert_eq!(parse_wait_budget(Some("0")), None);
     }
 
     #[test]
