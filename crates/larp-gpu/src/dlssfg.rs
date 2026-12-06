@@ -1534,6 +1534,15 @@ impl Presenting {
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
+/// The card's memory frame generation is given room for ([`make_feature`]).
+const FG_ROOM: u64 = 384 << 20;
+
+/// Whether the card's memory has [`FG_ROOM`] left under the system's
+/// budget for the process (`used` and `system` by the system's count).
+fn fg_has_room(used: u64, system: u64) -> bool {
+    used.saturating_add(FG_ROOM) <= system
+}
+
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
@@ -1544,6 +1553,26 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             host.log_video_memory(when);
         }
     };
+    // Not where the card's memory is full: what the feature takes (its
+    // context and the textures of the generated frames, some hundreds of
+    // MB at 1080p) would go past the card's budget, and the system would
+    // move the excess to the PC's memory, every frame then waiting on it.
+    // `LARP_FG_VRAM_GUARD=0` makes it anyway.
+    // By the system's own budget, not a lower `--card-budget`: what the
+    // feature takes pages out only past what the system gives the process.
+    if let Some(f) = crate::cardmem::figures()
+        && !fg_has_room(f.used, f.system)
+        && !std::env::var("LARP_FG_VRAM_GUARD").is_ok_and(|v| v.trim() == "0")
+    {
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.system >> 20,
+            room_mb = FG_ROOM >> 20,
+            "frame generation: not made, the card's memory has not the room for it (lower the texture detail or the \
+             upscaler's render size, then turn it off and on again; LARP_FG_VRAM_GUARD=0 makes it anyway)"
+        );
+        return None;
+    }
     memory("right before the frame generation feature is made");
     let of = match made.generator {
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
@@ -2719,5 +2748,23 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod fg_room_tests {
+    use super::{FG_ROOM, fg_has_room};
+
+    #[test]
+    fn frame_generation_room_goes_by_the_system_budget() {
+        const MIB: u64 = 1 << 20;
+        // A 16 GiB card with a low `--stream-budget`/`--card-budget`: the
+        // guard sees only the system's budget, so it makes the feature.
+        assert!(fg_has_room(3000 * MIB, 15 << 30));
+        // A 6 GB laptop card near its budget: not made.
+        assert!(!fg_has_room(5000 * MIB, 5233 * MIB));
+        // Exactly the room left: made.
+        assert!(fg_has_room(5233 * MIB - FG_ROOM, 5233 * MIB));
+        assert!(!fg_has_room(u64::MAX, 5233 * MIB));
     }
 }
