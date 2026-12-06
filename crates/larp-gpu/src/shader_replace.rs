@@ -262,6 +262,44 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     }
 }
 
+/// A digest of the replacements in use: the folder's file names, sizes
+/// and times of change (zeros when they are off or the folder is not
+/// found). Pipelines named on disk by a replaced program's code change
+/// with it (`pipeline::blobs`' index of names).
+pub(crate) fn folder_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        if switched_off() {
+            hash.update(b"off");
+            return *hash.finalize().as_bytes();
+        }
+        let Ok(dir) = folder() else { return [0; 32] };
+        let mut files: Vec<(std::ffi::OsString, u64, u128)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                let changed = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                meta.is_file().then(|| (e.file_name(), meta.len(), changed))
+            })
+            .collect();
+        files.sort();
+        for (name, len, changed) in files {
+            hash.update(name.as_encoded_bytes());
+            hash.update(&[0]);
+            hash.update(&len.to_le_bytes());
+            hash.update(&changed.to_le_bytes());
+        }
+        *hash.finalize().as_bytes()
+    })
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")

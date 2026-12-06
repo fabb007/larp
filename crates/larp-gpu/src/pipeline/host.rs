@@ -770,7 +770,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -837,7 +837,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -924,13 +924,13 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
         };
@@ -1238,12 +1238,17 @@ fn mesh_pipeline(
 }
 
 /// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// The bytes `code` points at, borrowed (hashed for a pipeline's name on
+/// disk, `super::blobs::name`): a copy of each stage's code for every
+/// pipeline, as this was, copied the 100,000 pipelines' DXIL (hundreds of KB
+/// each) only to hash it.
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
+    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
+        return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    // SAFETY: a translation's own bytes, alive while its shader is, which
+    // outlives the description `code` belongs to.
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
 fn root_signature(
@@ -1289,6 +1294,33 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((shared_root_signature(device, bytes)?, bytes.to_vec()))
     }
+}
+
+/// The host's root signature for the serialized `bytes`, made once per
+/// device and shared by every pipeline whose bindings serialize the same.
+/// Pipelines of the same shaders (and many of different ones) define the
+/// same root signature; each made its own before, a driver call for each
+/// of the 60,000 to 100,000 a start goes through, those made at the menu
+/// only for their blob included.
+fn shared_root_signature(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use windows::core::Interface;
+
+    struct Shared(ID3D12RootSignature);
+    // SAFETY: D3D12 root signatures are free-threaded and immutable.
+    unsafe impl Send for Shared {}
+
+    static ROOTS: Mutex<Option<HashMap<(usize, [u8; 32]), Shared>>> = Mutex::new(None);
+    let key = (device.as_raw() as usize, *blake3::hash(bytes).as_bytes());
+    if let Some(found) = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return Ok(found.0.clone());
+    }
+    // SAFETY: a whole serialized root signature.
+    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have made the same meanwhile: keep the first.
+    Ok(roots.get_or_insert_with(HashMap::new).entry(key).or_insert(Shared(made)).0.clone())
 }

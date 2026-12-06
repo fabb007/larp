@@ -234,6 +234,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    save_index();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -606,6 +607,7 @@ fn pipeline_in<T>(
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
+        named(store, name);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -619,6 +621,7 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
+                    named(store, name);
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
@@ -684,7 +687,10 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            keep(store, name, blob, replace);
+            named(Some(store), name);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -903,4 +909,163 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+
+thread_local! {
+    /// The name on disk of the pipeline this thread last created, loaded or
+    /// passed over with its entry there ([`take_named`]).
+    static NAMED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Notes `name` as the entry of the pipeline this thread makes: its blob is
+/// on disk, or queued for the writer.
+fn named(store: Option<&Store>, name: &str) {
+    if store.is_some_and(|s| s.entries.is_some()) {
+        NAMED.with(|n| *n.borrow_mut() = Some(name.to_owned()));
+    }
+}
+
+/// The name [`named`] noted on this thread since the last call, if any.
+pub(crate) fn take_named() -> Option<String> {
+    NAMED.with(|n| n.borrow_mut().take())
+}
+
+/// Each title pipeline's entry on disk, by its key across runs
+/// (`make::key_of`): `<key> <name>` lines in a file beside the entries,
+/// after a line naming the translator and the replacements they were made
+/// with.
+///
+/// A pipeline's name follows from its translated code and root signature,
+/// so finding it meant translating its shaders (or reading them from the
+/// shader cache), making the root signature and hashing every stage's
+/// code: at a start after the first, for each of the 60,000 to 100,000
+/// listed pipelines, only to see that its blob is there and pass it over
+/// (`unless_on_disk`). With the index, a listed pipeline whose entry is
+/// named there and on disk is passed over before any of that
+/// (`make::Pending::make`).
+///
+/// An entry that is stale (a program replaced since, under the same
+/// translator) passes over a pipeline whose blob under its new name is
+/// missing: its first draw then makes it, as for any pipeline released at
+/// the menu, and notes the new name. A file of another translator or other
+/// replacements is written anew.
+const INDEX_FILE: &str = "warm-index.txt";
+
+struct Index {
+    names: HashMap<String, String>,
+    fresh: Vec<(String, String)>,
+    /// The file's first line, as this run would write it.
+    header: String,
+    /// The file on disk is of another header (or absent): written whole at
+    /// the next save.
+    rewrite: bool,
+    file: PathBuf,
+}
+
+fn index() -> Option<&'static Mutex<Index>> {
+    static INDEX: OnceLock<Option<Mutex<Index>>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            if std::env::var("LARP_PIPELINE_INDEX").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                tracing::info!("pipeline blobs: index of names off (LARP_PIPELINE_INDEX=0)");
+                return None;
+            }
+            let file = store()?.entries.as_ref()?.join(INDEX_FILE);
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let header = format!(
+                "larp pipeline index v1 {} {}",
+                hex(crate::shader_cache::build_id()),
+                hex(&crate::shader_replace::folder_digest())
+            );
+            let began = Instant::now();
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let mut lines = text.lines();
+            let same = lines.next() == Some(header.as_str());
+            let mut names = HashMap::new();
+            if same {
+                let hex32 = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                for line in lines {
+                    // Later lines win: a pipeline made again under a new name.
+                    if let Some((key, name)) = line.split_once(' ')
+                        && hex32(key)
+                        && hex32(name)
+                    {
+                        names.insert(key.to_owned(), name.to_owned());
+                    }
+                }
+            }
+            tracing::info!(
+                entries = names.len(),
+                ms = began.elapsed().as_millis() as u64,
+                kept = same,
+                "pipeline blobs: index of names read (a listed pipeline named there with its blob on disk is passed \
+                 over at once)"
+            );
+            Some(Mutex::new(Index { names, fresh: Vec::new(), header, rewrite: !same, file }))
+        })
+        .as_ref()
+}
+
+/// The entry of the title pipeline with `key`, if the index names one
+/// whose blob is on disk or queued for the writer.
+pub(crate) fn indexed_on_disk(key: &str) -> bool {
+    let Some(store) = store() else { return false };
+    let Some(index) = index() else { return false };
+    let name = index.lock().unwrap_or_else(|e| e.into_inner()).names.get(key).cloned();
+    name.is_some_and(|name| store.on_disk(&name))
+}
+
+/// The title pipeline with `key` has its entry under `name`.
+pub(crate) fn index_name(key: &str, name: String) {
+    let Some(index) = index() else { return };
+    let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+    if index.names.get(key) != Some(&name) {
+        index.fresh.push((key.to_owned(), name.clone()));
+        index.names.insert(key.to_owned(), name);
+    }
+}
+
+/// Appends the names noted since the last save (the writer's thread, and
+/// the end), or writes the file anew if it was of another header.
+fn save_index() {
+    let Some(index) = index() else { return };
+    let (file, text, rewrite) = {
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.fresh.is_empty() && !index.rewrite {
+            return;
+        }
+        let rewrite = std::mem::take(&mut index.rewrite);
+        let mut text = String::new();
+        if rewrite {
+            text.push_str(&index.header);
+            text.push('\n');
+            index.fresh.clear();
+            for (key, name) in &index.names {
+                text.push_str(&format!("{key} {name}\n"));
+            }
+        } else {
+            for (key, name) in index.fresh.drain(..) {
+                text.push_str(&format!("{key} {name}\n"));
+            }
+        }
+        (index.file.clone(), text, rewrite)
+    };
+    let written = if rewrite {
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        file.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, text.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    } else {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes()))
+    };
+    if let Err(e) = written {
+        tracing::debug!(error = %e, "pipeline blobs: index of names not saved, written anew at the next save");
+        index.lock().unwrap_or_else(|e| e.into_inner()).rewrite = true;
+    }
 }

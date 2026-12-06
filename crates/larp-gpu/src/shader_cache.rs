@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
@@ -91,6 +91,13 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// What identifies this translator and the settings it runs with
+/// ([`build`]): what a translation, and so a pipeline's name on disk,
+/// follows from besides its container. Known once the host is made.
+pub(crate) fn build_id() -> &'static [u8; 32] {
+    build()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -128,12 +135,11 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -145,7 +151,6 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
@@ -174,31 +179,32 @@ fn cached(
 ) -> Result<HostShader, String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
+    let converter = Translate { id, translate };
+    // One read for a hit (no existence check before it), and a miss decodes
+    // what it just encoded, from memory, instead of reading its file back.
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+        let (bytes, converted) = cache
+            .load_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            let _zone = larp_tracy::zone!("shader cache: decode");
+            decode(&bytes)
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+            let (counter, what) = if converted {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            tracing::trace!(id, "shader cache: {what}");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        tracing::debug!(id, "shader cache: entry unreadable, translated again");
+        cache.remove(&converter, &input);
+        if converted {
+            break;
+        }
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)

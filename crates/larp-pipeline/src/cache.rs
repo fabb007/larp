@@ -46,6 +46,60 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
+    /// The cached output for `input` as bytes, converting it first if
+    /// needed, and whether it was converted now. A hit is one read (no
+    /// separate existence check: on Windows each file open and stat goes
+    /// through the antivirus filter, and the shader cache does tens of
+    /// thousands of them at a start). A miss publishes the output like
+    /// [`Cache::get_or_convert`] and returns it from memory, without reading
+    /// back what it just wrote.
+    pub fn load_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<(Vec<u8>, bool)> {
+        let key = CacheKey::new(converter, input);
+        let path = self.path_for(&key);
+        {
+            let _zone = larp_tracy::zone!("cache: read");
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+                    return Ok((bytes, false));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, path = %path.display(), "cache: entry unreadable, converted again");
+                }
+            }
+        }
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        if let Err(e) = self.publish(&path, &output) {
+            // The output is still good for this run; the next one converts again.
+            tracing::debug!(error = %e, path = %path.display(), "cache: entry not written");
+        }
+        Ok((output, true))
+    }
+
+    /// Removes the entry for `input`, if there is one (an entry that did not
+    /// decode).
+    pub fn remove(&self, converter: &dyn Converter, input: &[u8]) {
+        let _ = std::fs::remove_file(self.path_for(&CacheKey::new(converter, input)));
+    }
+
+    fn publish(&self, path: &Path, output: &[u8]) -> Result<()> {
+        let _zone = larp_tracy::zone!("cache: write");
+        let dir = path.parent().expect("hashed path has a parent");
+        std::fs::create_dir_all(dir)?;
+        let tmp = tempfile_in(dir);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let written = file.write_all(output);
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&tmp, path));
+        if published.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(published?)
+    }
+
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
@@ -242,5 +296,24 @@ mod tests {
         let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
         assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn load_or_convert_converts_once_then_reads() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let calls = AtomicUsize::new(0);
+        let c = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_ascii_uppercase())
+        });
+        assert_eq!(cache.load_or_convert(&c, b"abc").unwrap(), (b"ABC".to_vec(), true));
+        assert_eq!(cache.load_or_convert(&c, b"abc").unwrap(), (b"ABC".to_vec(), false));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // The same file layout as `get_or_convert`.
+        assert!(cache.get_or_convert(&c, b"abc").unwrap().is_file());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        cache.remove(&c, b"abc");
+        assert_eq!(cache.load_or_convert(&c, b"abc").unwrap(), (b"ABC".to_vec(), true));
     }
 }

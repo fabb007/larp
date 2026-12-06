@@ -167,9 +167,22 @@ impl Pending {
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
+        // Its entry named in the index of earlier runs and on disk: passed
+        // over before its shaders are translated or its root signature made
+        // (`super::blobs::indexed_on_disk`).
+        if warming && super::blobs::indexed_on_disk(&self.key) && self.release_if_unasked(keep_resident) {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            PASSED_BY_INDEX.fetch_add(1, Ordering::Relaxed);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
+        let _ = super::blobs::take_named();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             if self.release_if_unasked(keep_resident) {
+                self.index_named();
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -177,6 +190,7 @@ impl Pending {
             }
             made = host();
         }
+        self.index_named();
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -202,6 +216,14 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+    }
+
+    /// Notes in the index of names (`super::blobs::index_name`) the entry on
+    /// disk this thread's making of it last used.
+    fn index_named(&self) {
+        if let Some(name) = super::blobs::take_named() {
+            super::blobs::index_name(&self.key, name);
         }
     }
 
@@ -469,6 +491,9 @@ impl SystemCommit {
 /// Graphics pipelines kept for draws, including those retained at warmup, compute
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
+/// Listed pipelines passed over by the index of names, before any
+/// translation (`super::blobs::indexed_on_disk`).
+pub(crate) static PASSED_BY_INDEX: AtomicU64 = AtomicU64::new(0);
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
@@ -1590,7 +1615,10 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => {
+            let held = hold_workers_for(logical, ram_gib).max(hold_workers_by_free(logical, available_ram_gib()));
+            (default, held)
+        }
     };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
@@ -1609,6 +1637,34 @@ fn total_ram_gib() -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Physical RAM free now in GiB (rounded down), or `None` if unavailable.
+fn available_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(mem.ullAvailPhys >> 30)
+    } else {
+        None
+    }
+}
+
+/// Workers while the title is held at its menu by the memory free when
+/// they start: one per GiB past 4 GiB kept free, up to one per logical
+/// processor (24 at most). The tiers of [`memory_cap`] go by the PC's
+/// total and hold a 16 GiB PC to 4 workers on any processor; measured on
+/// 32 GiB, the process's private memory grew by about 1 GiB a worker
+/// (8 workers 9.9 GB, 12 workers 11.5 GB with the title's ~2 GB in it),
+/// so a 16 GiB PC with 10 GiB free has room for 6. The workers past the
+/// steady count leave when the hold ends ([`leaves`]).
+fn hold_workers_by_free(logical: usize, free_gib: Option<u64>) -> usize {
+    let Some(free) = free_gib else { return 0 };
+    (free.saturating_sub(4) as usize).min(logical.clamp(2, 24))
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -1776,6 +1832,7 @@ fn say_drained() {
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            of_them_by_the_index = PASSED_BY_INDEX.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
@@ -2038,6 +2095,10 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+        assert_eq!(hold_workers_by_free(12, Some(10)), 6);
+        assert_eq!(hold_workers_by_free(12, Some(3)), 0);
+        assert_eq!(hold_workers_by_free(8, Some(40)), 8);
+        assert_eq!(hold_workers_by_free(12, None), 0);
         assert_eq!(hold_workers_for(12, Some(31)), 12);
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
