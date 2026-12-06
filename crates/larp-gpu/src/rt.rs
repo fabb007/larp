@@ -109,6 +109,29 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// `LARP_RAY_TRACING=off` (or `0`): every ray the title's programs trace
+/// misses. The host still builds the title's structures (the title reads
+/// their sizes and compacted sizes back, and its programs bind them), but
+/// every program is given our empty top level in their place, in its root
+/// view and in the view heap's slots ([`structure`], [`show`]): its rays
+/// cross no triangle and cost the card almost nothing, and what they shade
+/// is lit (no ray-traced shadows). For a card that cannot afford the
+/// title's ray tracing, which a Series S always runs.
+pub(crate) fn rays_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = std::env::var("LARP_RAY_TRACING")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!(
+                "host ray tracing: rays off (LARP_RAY_TRACING=off): every program traces our empty top level, no \
+                 ray-traced shadows"
+            );
+        }
+        off
+    })
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -1265,6 +1288,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
+        && !rays_off()
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
@@ -1771,7 +1795,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
+    let shown = s.built.get(&title).filter(|_| !rays_off()).cloned().or_else(|| {
         made().map(|r| Shown {
             resource: r.empty.clone(),
             gpu: r.empty_gpu,
@@ -1816,6 +1840,10 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
+    if rays_off() {
+        // The slots keep our empty top level ([`rays_off`]).
+        return;
+    }
     {
         let mut s = heap_slots();
         if let Some(s) = s.as_mut()
