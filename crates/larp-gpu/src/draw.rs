@@ -338,10 +338,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
-    let host_pointers: Vec<usize> = heaps
-        .iter()
-        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
-        .collect();
+    let host_pointers: Vec<u64> = heaps.iter().map(|heap| heap.host().unwrap().id()).collect();
     {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
@@ -6568,7 +6565,7 @@ impl State {
             if bytes_moved {
                 // In the entries' order, as a build pushes them.
                 built.bytes.clear();
-                let bytes = built.entries.iter().filter(|&&e| e & IS_BYTES != 0).map(|&e| e & tablefill::INDEX);
+                let bytes = built.entries.iter().filter(|&&e| e & IS_BYTES != 0).map(|&e| (e & tablefill::INDEX) as TableSlot);
                 built.bytes.extend(bytes);
             }
             if !fast_from_before {
@@ -6834,7 +6831,7 @@ impl State {
     fn built_get(&self, compute: bool, at: At) -> Option<&Built> {
         match at {
             At::Slot(slot) => Some(&self.table_slots.get(usize::from(compute))?.get(usize::from(slot))?.built),
-            At::Persistent(i) => self.persistent.get(i as usize).map(|b| &**b),
+            At::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
         }
     }
 
