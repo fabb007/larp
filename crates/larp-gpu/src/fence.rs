@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -33,6 +33,10 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    /// Queue-wait satisfaction latches set when `fence::set` publishes a
+    /// qualifying value (so a rapid rewind to a smaller value cannot hide a
+    /// satisfied wait from a queue that registered before the rewind).
+    queue_waits: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -54,6 +58,7 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        queue_waits: Mutex::new(Vec::new()),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -102,6 +107,19 @@ impl Fence {
     }
 }
 
+/// Registers a guest queue wait for `wanted` on `this`, returning a latch
+/// that becomes `true` as soon as `this` reaches `>= wanted` (even if the
+/// fence later rewinds to a smaller value before the queue is drained).
+pub(crate) fn register_wait(this: This, wanted: u64) -> Arc<AtomicBool> {
+    let fence = fence(this);
+    let mut queue_waits = fence.queue_waits.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Acquire) >= wanted {
+        return Arc::new(AtomicBool::new(true));
+    }
+    let latch = Arc::new(AtomicBool::new(false));
+    queue_waits.push((wanted, Arc::clone(&latch)));
+    latch
+}
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
@@ -129,8 +147,18 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue_waits = fence.queue_waits.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     crate::framewaits::reached(this as usize, value);
+    queue_waits.retain(|(wanted, latch)| {
+        if *wanted <= value {
+            latch.store(true, Ordering::Release);
+            false
+        } else {
+            Arc::strong_count(latch) > 1
+        }
+    });
+    drop(queue_waits);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
