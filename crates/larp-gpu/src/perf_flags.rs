@@ -149,6 +149,9 @@ pub(crate) fn opt_fast_views() -> bool {
         &ON,
         "LARP_OPT_FAST_VIEWS",
         "lock-free note_buffer bitmap + mirror_written + fast ExecuteIndirect/copy",
+    )
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
