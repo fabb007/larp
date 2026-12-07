@@ -76,9 +76,11 @@
 //! pause a hand-out the lowered budget refuses raises the budget instead
 //! (a loan, [`Locked::lend`]): by what the hand-out needs and [`LOAN_STEP`]
 //! more, up to the title's own budget, less what the card has no room for
-//! under its target ([`loan_ceiling`]). Once the pause is over the budget
-//! steps back down with the use at every hand-out and release
-//! ([`repaid`]), never under the use, to the lowered one.
+//! under its target ([`loan_ceiling`]). A map refused after its loans (a
+//! later chunk that finds no room, the arena not open) takes them back
+//! ([`Locked::unlend`]): only what is handed out stays lent. Once the pause
+//! is over the budget steps back down with the use at every hand-out and
+//! release ([`repaid`]), never under the use, to the lowered one.
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
@@ -515,6 +517,24 @@ impl Locked {
         self.set_budget(to);
         LOANS.fetch_add(1, Relaxed);
         true
+    }
+
+    /// The budget and the count of loans now, for [`Locked::unlend`].
+    fn loans(&self) -> (u64, u64) {
+        (self.budget(), LOANS.load(Relaxed))
+    }
+
+    /// A hand-out refused after loans made for it ([`Locked::lend`]) leaves
+    /// nothing handed out: the budget goes back to what it was `before`
+    /// them ([`Locked::loans`], taken under the same hold of the lock), and
+    /// so does the count of loans. Never under the use: the title's count is
+    /// back where it was then, and at most the budget then.
+    fn unlend(&self, before: (u64, u64)) {
+        if self.budget() == before.0 {
+            return;
+        }
+        self.set_budget(before.0.max(self.used().saturating_add(0xFFFF) & !0xFFFF));
+        LOANS.store(before.1, Relaxed);
     }
 
     /// Outside the title's streaming pause, a budget raised in one steps
@@ -1307,6 +1327,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     t.repay();
+    // As the budget stands before any loan of this map's (for the map, or
+    // for a new small page of it): a map refused after them takes them back.
+    let before = t.loans();
     if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
@@ -1316,6 +1339,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
+        t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
@@ -1348,6 +1372,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        // Nothing of the map stays handed out (the title's count is back
+        // where it was), and nothing it was lent stays lent, in the pause or
+        // out of it (`repay` lends nothing back while the pause is held).
+        t.unlend(before);
         add(REFUSED_MAPS, 1);
         drop(g);
         drop(t);
@@ -2525,60 +2553,132 @@ mod tests {
         assert_eq!(repaid(2000 * MIB, 2000 * MIB, 2600 * MIB), 2000 * MIB);
     }
 
-    /// The only test that installs a title: its counters, budgets and
-    /// pause byte are these statics, and its lock functions do nothing.
-    #[test]
-    fn only_the_streaming_pause_lends_and_the_loan_is_repaid_after_it() {
-        static USED: AtomicU64 = AtomicU64::new(2000 * MIB);
-        static BUDGET: AtomicU64 = AtomicU64::new(2000 * MIB);
-        static STARVED: AtomicU8 = AtomicU8::new(0);
-        static PEAK: AtomicU64 = AtomicU64::new(0);
-        static CATEGORY_BUDGETS: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
-        static PAUSE: AtomicU8 = AtomicU8::new(0);
+    // A title of statics for the tests that take its lock: its counters,
+    // budgets and pause byte, and lock functions that do nothing. Those
+    // tests run one at a time ([`title_of_statics`]) and set what they read.
+    static T_USED: AtomicU64 = AtomicU64::new(0);
+    static T_BUDGET: AtomicU64 = AtomicU64::new(0);
+    static T_STARVED: AtomicU8 = AtomicU8::new(0);
+    static T_PEAK: AtomicU64 = AtomicU64::new(0);
+    static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+    static T_PAUSE: AtomicU8 = AtomicU8::new(0);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Installs the title of statics (once), holds the tests that use it
+    /// one at a time, and sets its pool at `used` of a budget lowered to
+    /// `lowered` from 3977 MB, out of any pause, with nothing lent.
+    fn title_of_statics(used: u64, lowered: u64) -> std::sync::MutexGuard<'static, ()> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         extern "system" fn nothing(_: usize) {}
         let _ = TITLE.set(Title {
             lock: 0,
             lock_fn: nothing as *const () as usize,
             unlock_fn: nothing as *const () as usize,
-            used: USED.as_ptr() as usize,
-            budget: BUDGET.as_ptr() as usize,
-            starved: STARVED.as_ptr() as usize,
-            peak: PEAK.as_ptr() as usize,
-            categories: CATEGORY_BUDGETS.as_ptr() as usize,
-            pause: PAUSE.as_ptr() as usize,
+            used: T_USED.as_ptr() as usize,
+            budget: T_BUDGET.as_ptr() as usize,
+            starved: T_STARVED.as_ptr() as usize,
+            peak: T_PEAK.as_ptr() as usize,
+            categories: T_CATEGORIES.as_ptr() as usize,
+            pause: T_PAUSE.as_ptr() as usize,
         });
+        T_USED.store(used, Relaxed);
+        T_BUDGET.store(lowered, Relaxed);
+        T_STARVED.store(0, Relaxed);
+        T_PAUSE.store(0, Relaxed);
         OWN.store(3977 * MIB, Relaxed);
-        LOWERED.store(2000 * MIB, Relaxed);
+        LOWERED.store(lowered, Relaxed);
+        CEILING.store(0, Relaxed);
+        LOANS.store(0, Relaxed);
+        serial
+    }
+
+    #[test]
+    fn only_the_streaming_pause_lends_and_the_loan_is_repaid_after_it() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
         let t = Locked::take();
 
         // While the game runs, the lowered budget refuses as before.
         assert!(!t.lend(4 * MIB));
-        assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
         // Another kind of pause alone lends nothing.
-        PAUSE.store(1, Relaxed);
+        T_PAUSE.store(1, Relaxed);
         assert!(!t.lend(4 * MIB));
         // The streaming pause (alone or with the other) lends.
-        PAUSE.store(STREAMING_PAUSE | 1, Relaxed);
+        T_PAUSE.store(STREAMING_PAUSE | 1, Relaxed);
         assert!(t.lend(4 * MIB));
-        assert_eq!(BUDGET.load(Relaxed), 2068 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2068 * MIB);
         assert_eq!(CEILING.load(Relaxed), 3977 * MIB);
-        USED.store(2004 * MIB, Relaxed);
+        T_USED.store(2004 * MIB, Relaxed);
         // In the pause nothing is repaid.
         t.repay();
-        assert_eq!(BUDGET.load(Relaxed), 2068 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2068 * MIB);
         // Over: back to the use, then to the lowered budget as it falls.
-        PAUSE.store(0, Relaxed);
+        T_PAUSE.store(0, Relaxed);
         t.repay();
         assert_eq!(CEILING.load(Relaxed), 0);
-        assert_eq!(BUDGET.load(Relaxed), 2004 * MIB);
-        USED.store(1900 * MIB, Relaxed);
+        assert_eq!(T_BUDGET.load(Relaxed), 2004 * MIB);
+        T_USED.store(1900 * MIB, Relaxed);
         t.repay();
-        assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
         // With no budget lowered nothing is lent.
         LOWERED.store(0, Relaxed);
-        PAUSE.store(STREAMING_PAUSE, Relaxed);
-        USED.store(2000 * MIB, Relaxed);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        T_USED.store(2000 * MIB, Relaxed);
         assert!(!t.lend(4 * MIB));
-        assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    /// A resource map of `sizes`, all virtual chunks, as the title lays one
+    /// out: the counts at +0 and +1, the chunks' `{source, destination,
+    /// size}` from +16.
+    fn map_of(sizes: &[u64]) -> Vec<u8> {
+        let mut map = vec![0u8; 16 + 24 * sizes.len()];
+        map[0] = sizes.len() as u8;
+        for (i, size) in sizes.iter().enumerate() {
+            map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        map
+    }
+
+    /// In the streaming pause, a map whose estimate is lent for, of which a
+    /// small chunk makes a new small page (the title's count up 64 KiB) and
+    /// a later chunk finds no room in the arena, is refused with nothing
+    /// handed out, and nothing lent either: the budget, the count and the
+    /// loans are where they were before the map. Then the arena has room
+    /// again for that later chunk alone, which is lent for and stays lent.
+    #[test]
+    fn a_map_refused_after_its_loan_gives_the_loan_back() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        // An arena of two pages: the small page takes the first, and a block
+        // of two pages then finds no room.
+        // SAFETY: a new reservation, the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, 2));
+
+        let mut map = map_of(&[4096, 2 * PAGE as u64]);
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB, "the small page went back with the map");
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB, "the map's loan went back with it");
+        assert_eq!(LOANS.load(Relaxed), 0);
+        assert!(state().as_ref().is_some_and(|s| s.small.is_empty() && s.blocks.is_empty()));
+
+        // The block alone fits the arena now: lent for, handed out, kept.
+        let mut map = map_of(&[2 * PAGE as u64]);
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB + 2 * PAGE as u64);
+        assert_eq!(T_BUDGET.load(Relaxed), 2064 * MIB + 2 * PAGE as u64);
+        assert_eq!(LOANS.load(Relaxed), 1);
+        // SAFETY: as above.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB);
+
+        *state() = None;
+        // SAFETY: the test's reservation; nothing in it is handed out now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
