@@ -720,6 +720,40 @@ pub struct LodScale {
     pub metres: usize,
 }
 
+/// The world LOD scale, the small-object cull threshold and the vehicle
+/// LOD bias as the engine reads them: globals that the apply's renderer
+/// part (`ApplySystemSettingsToRenderer`, title+0x22434A0, which
+/// [`SettingsManager::apply`] reaches) writes from the block. The title's
+/// LOD start-up (title+0x1DF5040) later stores 1.0 into the scale, during
+/// the load; the distance made of it stays (up5's `detail.rs`, ReVIctory).
+/// `LARP_LOD_HOLD` keeps them at the block's values (`apps/larp` `hooks.rs`).
+/// From luannzin's Port Gellhorn (`patches/larp-rx7600.patch`), GPL-3.0.
+#[derive(Debug, Clone, Copy)]
+pub struct LodHold {
+    /// The scale's, the cull threshold's and the vehicle bias's copies, in
+    /// that order.
+    pub copies: [LodCopy; 3],
+    /// Offset in the image of the distance in metres detailed models reach,
+    /// `clamp(scale, 0, 1) * 950 + 50`, which the call after the scale's
+    /// store makes of it.
+    pub metres: usize,
+}
+
+/// One copy of a block field into its global, in the apply's renderer part.
+#[derive(Debug, Clone, Copy)]
+pub struct LodCopy {
+    /// Offset in the image of the copy, and its bytes: the field's load from
+    /// the block's system part (the block +0x450), then its store to the
+    /// global, or for the vehicle bias the call of its setter, which stores
+    /// it as it is (`vmovss [global], xmm0; ret`).
+    pub site: usize,
+    pub bytes: &'static [u8],
+    /// The field's offset in the block (`crate::settings`).
+    pub field: usize,
+    /// The global's offset in the image.
+    pub global: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1364,6 +1398,7 @@ pub struct Hooks {
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
+    pub lod_hold: Option<LodHold>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1844,6 +1879,32 @@ const HOOKS: &[Hooks] = &[Hooks {
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    lod_hold: Some(LodHold {
+        copies: [
+            // vmovss xmm0, [rsi+0D4h]; vmovss [rip+7F1ABE6h], xmm0.
+            LodCopy {
+                site: 0x224_360A,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0xD4, 0x00, 0x00, 0x00, 0xC5, 0xFA, 0x11, 0x05, 0xE6, 0xAB, 0xF1, 0x07],
+                field: 0x524,
+                global: 0xA15_E200,
+            },
+            // vmovss xmm0, [rsi+10Ch]; vmovss [rip+46061EBh], xmm0.
+            LodCopy {
+                site: 0x224_3651,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x0C, 0x01, 0x00, 0x00, 0xC5, 0xFA, 0x11, 0x05, 0xEB, 0x61, 0x60, 0x04],
+                field: 0x55C,
+                global: 0x684_984C,
+            },
+            // vmovss xmm0, [rsi+184h]; call the setter at title+0x5EEF340.
+            LodCopy {
+                site: 0x224_3720,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x84, 0x01, 0x00, 0x00, 0xE8, 0x13, 0xBC, 0xCA, 0x03],
+                field: 0x5D4,
+                global: 0x8FE_0850,
+            },
+        ],
+        metres: 0x6B5_20B0,
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2200,5 +2261,37 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    /// Each copy loads its block field from the system part and stores to
+    /// its global (the vehicle bias calls its setter); the fields are the
+    /// layer's settings keys.
+    #[test]
+    fn the_lod_copies_read_their_fields_and_write_their_globals() {
+        // Where the rel32 that ends the copy points.
+        let target = |c: &LodCopy| {
+            let rel = i32::from_le_bytes(c.bytes[c.bytes.len() - 4..].try_into().unwrap());
+            ((c.site + c.bytes.len()) as i64 + i64::from(rel)) as usize
+        };
+        for h in HOOKS {
+            let Some(l) = h.lod_hold else { continue };
+            for c in &l.copies {
+                assert_eq!(c.bytes[..4], [0xC5, 0xFA, 0x10, 0x86], "vmovss xmm0, [rsi+disp32]");
+                assert_eq!(0x450 + u32::from_le_bytes(c.bytes[4..8].try_into().unwrap()) as usize, c.field);
+            }
+            let [scale, cull, vehicle] = l.copies;
+            assert_eq!(target(&scale), scale.global);
+            assert_eq!(target(&cull), cull.global);
+            assert_eq!(vehicle.bytes[8], 0xE8, "call rel32");
+            assert_eq!(target(&vehicle), 0x5EE_F340, "the vehicle bias's setter");
+        }
+        let keys = |key| crate::settings::SETTINGS.iter().find(|s| s.key == key).map(|s| s.target);
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.lod_hold)
+            .expect("the build's entry");
+        for (key, c) in [("object_detail_distance", l.copies[0]), ("small_cull_threshold", l.copies[1]), ("vehicle_lod_bias", l.copies[2])] {
+            assert!(
+                matches!(keys(key), Some(crate::settings::Target::Field { at, .. }) if at == c.field),
+                "{key}"
+            );
+        }
     }
 }
