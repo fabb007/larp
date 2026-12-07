@@ -338,10 +338,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
-    let host_pointers: Vec<usize> = heaps
-        .iter()
-        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
-        .collect();
+    let host_pointers: Vec<u64> = heaps.iter().map(|heap| heap.host().unwrap().id()).collect();
     {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
