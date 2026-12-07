@@ -2267,6 +2267,16 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    if let Some(l) = LOD_HOLD.get() {
+        // SAFETY: as above; four-byte fields inside it.
+        let field = |at: usize| unsafe { ((settings + at) as *const f32).read_unaligned() };
+        let scale = field(l.copies[0].field);
+        let held = [scale, lod_metres(scale), field(l.copies[1].field), field(l.copies[2].field)];
+        for (slot, value) in LOD_HELD.iter().zip(held) {
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+        LOD_ASKED.store(true, Ordering::Release);
+    }
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -2415,6 +2425,80 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    if std::env::var("LARP_LOD_HOLD").is_ok_and(|v| v.trim() == "1") {
+        lod_hold(blake3_hex, base);
+    }
+}
+
+/// `LARP_LOD_HOLD`: the table's copies, once found in the image; the values
+/// the last apply was given, as f32 bits, in the order of [`lod_hold`]'s
+/// globals; and whether an apply has given them yet.
+static LOD_HOLD: std::sync::OnceLock<larp_game::hooks::LodHold> = std::sync::OnceLock::new();
+static LOD_HELD: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+static LOD_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The distance in metres detailed models reach at a LOD scale, as the
+/// title makes it (up5's `detail.rs`).
+fn lod_metres(scale: f32) -> f32 {
+    scale.clamp(0.0, 1.0) * 950.0 + 50.0
+}
+
+/// `LARP_LOD_HOLD=1` (off unless set): keeps the world LOD scale, the
+/// distance made of it, the small-object cull threshold and the vehicle
+/// LOD bias at what the last settings apply was given (the settings file,
+/// the menu), looked at twice a second. The title's LOD start-up stores 1.0
+/// into the scale during the load, after the boot's apply
+/// (`larp_game::hooks::LodHold`). From luannzin's Port Gellhorn, after up5's
+/// `detail.rs` (ReVIctory) and the extreme fork's hold, GPL-3.0. Nothing is
+/// held if a copy's bytes are not the table's.
+fn lod_hold(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_hold) else {
+        tracing::warn!("lod hold: none for this build (LARP_LOD_HOLD): the title's LOD settings are not held");
+        return;
+    };
+    for c in &l.copies {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+        if unsafe { std::slice::from_raw_parts((base + c.site) as *const u8, c.bytes.len()) } != c.bytes {
+            tracing::warn!("lod hold: the apply's copy at title+{:#x} is not the code the table names: nothing held", c.site);
+            return;
+        }
+    }
+    let globals = [l.copies[0].global, l.metres, l.copies[1].global, l.copies[2].global];
+    let _ = LOD_HOLD.set(l);
+    let spawned = std::thread::Builder::new().name("larp-lod-hold".into()).spawn(move || {
+        let mut said = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !LOD_ASKED.load(Ordering::Acquire) {
+                continue;
+            }
+            for (&global, slot) in globals.iter().zip(&LOD_HELD) {
+                let value = slot.load(Ordering::Relaxed);
+                let at = (base + global) as *mut u32;
+                // SAFETY: an aligned global in the data of the title's image,
+                // which stays mapped; the title reads and writes it with plain
+                // 32-bit loads and stores.
+                let was = unsafe { at.read_volatile() };
+                if was == value {
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe { at.write_volatile(value) };
+                if said < 16 {
+                    said += 1;
+                    tracing::info!(
+                        "lod hold: put back title+{global:#x} from {} to {}",
+                        f32::from_bits(was),
+                        f32::from_bits(value)
+                    );
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => tracing::info!("lod hold: the LOD scale, its distance, the small-object cull and the vehicle bias are held (LARP_LOD_HOLD)"),
+        Err(e) => tracing::warn!("lod hold: no thread ({e}): the title's LOD settings are not held"),
+    }
 }
 
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`
