@@ -265,17 +265,22 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut raw = [0u64; CATEGORIES];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let scaled = scale_categories(&raw, asked, own);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        c[0] = raw[i];
+        c[1] = scaled[i];
+        // SAFETY: as above.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -289,6 +294,45 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// A category budget scaled in the pool's ratio, in whole 64 KiB units.
+fn scale_budget(bytes: u64, asked: u64, own: u64) -> u64 {
+    ((u128::from(bytes) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+}
+
+/// Categories up to this size (props, interiors, vehicles, cutscene
+/// geometry) stay whole whenever they can.
+const KEEP_CATEGORY_UP_TO: u64 = 128 << 20;
+
+/// The category budgets for a pool lowered from `own` to `asked`: all of
+/// them as the title has them where their total fits the lowered pool (the
+/// Series S set totals 1,446 MiB, under the 2,500 MiB a 6 GB card gets);
+/// else the small categories whole and the large ones (textures) trimmed to
+/// the room left; else all in the pool's ratio. Scaling every category in
+/// the pool's ratio left the small ones (props, interiors) starved while
+/// the pool still had room (from YashasVM/victory-4050, 08851dd).
+/// `LARP_STREAM_SCALE_ALL=1` scales all in the pool's ratio as before.
+fn scale_categories(raw: &[u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("LARP_STREAM_SCALE_ALL").is_some_and(|v| v == "1")) {
+        return std::array::from_fn(|i| scale_budget(raw[i], asked, own));
+    }
+    scale_categories_kept(raw, asked, own)
+}
+
+fn scale_categories_kept(raw: &[u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let total: u64 = raw.iter().sum();
+    if total == 0 || total <= asked {
+        return *raw;
+    }
+    let small: u64 = raw.iter().copied().filter(|&b| b <= KEEP_CATEGORY_UP_TO).sum();
+    let large = total - small;
+    if small < asked && large > 0 {
+        let room = asked - small;
+        return std::array::from_fn(|i| if raw[i] <= KEEP_CATEGORY_UP_TO { raw[i] } else { scale_budget(raw[i], room, large) });
+    }
+    std::array::from_fn(|i| scale_budget(raw[i], asked, own))
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1331,6 +1375,20 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn categories_stay_whole_when_they_fit_the_lowered_pool() {
+        const MIB: u64 = 1 << 20;
+        let series_s = [1029 * MIB, 96 * MIB, 100 * MIB, 80 * MIB, 100 * MIB, 16 * MIB, 8 * MIB, 16 * MIB, MIB, 0];
+        assert_eq!(super::scale_categories_kept(&series_s, 2500 * MIB, 3977 * MIB), series_s);
+        // Too small for all: the small ones whole, the large one trimmed.
+        let s = super::scale_categories_kept(&series_s, 1000 * MIB, 3977 * MIB);
+        assert_eq!(&s[1..], &series_s[1..]);
+        assert!(s[0] < series_s[0] && s.iter().sum::<u64>() <= 1000 * MIB);
+        // Too small even for the small ones: all in the pool's ratio.
+        let s = super::scale_categories_kept(&series_s, 300 * MIB, 3977 * MIB);
+        assert!(s.iter().zip(series_s).all(|(a, b)| *a <= b));
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
