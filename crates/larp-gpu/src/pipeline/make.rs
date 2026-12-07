@@ -748,8 +748,10 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 /// [`Pending::lasting`]).
 const LOW_RAM_WAIT_BUDGET_MS: u64 = 8;
 
-fn default_wait_budget(ram_gib: Option<u64>) -> Option<Duration> {
-    ram_gib.filter(|&gib| gib <= 16).map(|_| Duration::from_millis(LOW_RAM_WAIT_BUDGET_MS))
+/// By the bytes the system reports, not whole GiB rounded down: 16.76 GiB
+/// (an 18 GB configuration) is past the threshold.
+fn default_wait_budget(ram_bytes: Option<u64>) -> Option<Duration> {
+    ram_bytes.filter(|&b| b <= 16 << 30).map(|_| Duration::from_millis(LOW_RAM_WAIT_BUDGET_MS))
 }
 
 /// Per-frame wait budget for non-lasting graphics pipelines:
@@ -761,7 +763,7 @@ fn pipeline_wait_budget() -> Option<Duration> {
         let (budget, source) = match std::env::var("LARP_PIPELINE_WAIT_MS") {
             Ok(raw) => (parse_wait_budget(Some(&raw)), "LARP_PIPELINE_WAIT_MS"),
             Err(_) => (
-                default_wait_budget(total_ram_gib()),
+                default_wait_budget(total_ram_bytes()),
                 "16 GiB of RAM or less (LARP_PIPELINE_WAIT_MS=0 turns it off)",
             ),
         };
@@ -1994,6 +1996,11 @@ fn worker_count() -> (usize, usize) {
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 fn total_ram_gib() -> Option<u64> {
+    total_ram_bytes().map(|b| b >> 30)
+}
+
+/// The PC's physical memory in bytes, as the system reports it.
+fn total_ram_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -2001,7 +2008,7 @@ fn total_ram_gib() -> Option<u64> {
     };
     // SAFETY: `dwLength` is initialized to the struct's exact size.
     if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
+        Some(mem.ullTotalPhys)
     } else {
         None
     }
@@ -2740,9 +2747,16 @@ mod tests {
 
     #[test]
     fn the_wait_budget_is_8_ms_by_default_on_16_gib_pcs() {
-        assert_eq!(default_wait_budget(Some(15)), Some(Duration::from_millis(8)));
-        assert_eq!(default_wait_budget(Some(16)), Some(Duration::from_millis(8)));
-        assert_eq!(default_wait_budget(Some(31)), None);
+        const GIB: u64 = 1 << 30;
+        let on = Some(Duration::from_millis(8));
+        // A 16 GB laptop reports a little under 16 GiB.
+        assert_eq!(default_wait_budget(Some(16 * GIB - 300 * (1 << 20))), on);
+        assert_eq!(default_wait_budget(Some(15 * GIB)), on);
+        assert_eq!(default_wait_budget(Some(16 * GIB)), on);
+        // Just past 16 GiB, and an 18 GB configuration (16.76 GiB): off.
+        assert_eq!(default_wait_budget(Some(16 * GIB + 1)), None);
+        assert_eq!(default_wait_budget(Some(18_000_000_000)), None);
+        assert_eq!(default_wait_budget(Some(31 * GIB)), None);
         assert_eq!(default_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("0")), None);
     }
