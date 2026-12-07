@@ -176,7 +176,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there, and never
-/// under that ([`AUTO_STREAM_FLOOR`]).
+/// under that ([`AUTO_STREAM_FLOOR`]) unless that is more than half the
+/// smaller of the process budget and the physical memory.
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
@@ -185,7 +186,10 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    ((process_budget.min(physical) / 3) & !0xFFFF).max(AUTO_STREAM_FLOOR)
+    let limit = process_budget.min(physical);
+    // The floor never asks for more than half of what the card can give.
+    let floor = AUTO_STREAM_FLOOR.min((limit / 2) & !0xFFFF);
+    ((limit / 3) & !0xFFFF).max(floor)
 }
 
 /// The least auto budget ([`auto_stream_budget`]). A third of a 6 GB
@@ -1287,6 +1291,12 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_STREAM_FLOOR);
         // A 6 GB laptop card: never under the floor.
         assert_eq!(auto_stream_budget(0, 5233 * MIB, 6001 * MIB), AUTO_STREAM_FLOOR);
+        // A low process budget or a small adapter: the floor stops at half
+        // the smaller of the two, never past what the card can give.
+        assert_eq!(auto_stream_budget(0, 1 << 30, 6 << 30), 512 * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 2 << 30), 1024 * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), 2048 * MIB);
+        assert!(auto_stream_budget(0, 3 << 30, 3 << 30) <= (3 << 30) / 2);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
