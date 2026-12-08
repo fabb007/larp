@@ -1,10 +1,23 @@
-# Larp no notebook do Fabricio: passagem para o Claude Code (atualizado 08/12/2026, 18h)
+# Larp no notebook do Fabricio: passagem para o Claude Code (atualizado 08/12/2026, 20h)
 
 Este arquivo resume o trabalho feito numa conversa do claude.ai. Leia antes de continuar, e leia também:
 - `v126.md`: a build nova sobre a v1.2.6-rc.2;
 - `pesquisa-0812.md`: os forks novos e a PGO.
 
-## O que mudou em 08/12 (o mais recente; vale mais que o resto)
+## 08/12, 20h: upstream main na v126 (o mais recente)
+- `perf/6gb-16gb-v126` agora = v1.2.6-rc.2 + os nossos commits + **merge de larpcity main** de 08/12 (#3986, #3951, #2586, #2206, #3251, #3901, #3565, #3864) + `bc926c2` (italiano das chaves dos sliders, para o teste de i18n).
+- Merge sem conflitos de texto. O port do #424 (`quick_keeping`/`take_quicked`) segue o mesmo protocolo de entrada da varredura nova do #3986.
+- **Primeira partida da v126b traduz todos os shaders de novo** (o #2586 e o #3251 mudam `larp-shader/src/emit/lower.rs`) e refaz os blobs de samplers estáticos (#2206). A v126 (rc.2) também recompilava, comparada ao `larp.exe` (a v124-perf2 tinha o #484 no tradutor). Para A/B: aquecer uma partida antes de medir.
+- Exes em `bin\`:
+  - `larp-v1.2.6-perf2.exe` (teste `v126b`);
+  - `larp-tracy.exe` + `larp.pdb`: esta branch + `Claude outputs\larp-v1.2.6-pso-stats.patch`, branch `prof/v126b-pso-stats`;
+  - os anteriores: `larp-tracy-v126rc2.exe`/`.pdb`.
+- Testes novos (exe padrão): `umafila` (`LARP_ONE_QUEUE=1`), `semskip` (`LARP_OPT_SKIP_UNTOUCHED_LISTS=0`). O Claude Code já tinha posto `ultraperf`, `semnis`, `boost` e `cardtimes`.
+- Diário do dia: `Claude outputs\diario\2026-12-08.md`.
+- Testes Linux que passam: larp-core, larp-game, larp-shader, larp-formats, larp-pe, larp-pipeline. larp-gpu, larp-hle e larp só compilam aqui.
+- PDBs grandes (>25 MB) não passam pelo `device_commit_files` com `stagedPath`: mandar com SendUserFile e usar o `fileUuid`.
+
+## O que mudou em 08/12 (tarde)
 - **Branch principal agora: `perf/6gb-16gb-v126`** (esta branch).
   - Base: larp **v1.2.6-rc.2** + 11 commits nossos portados da v124-perf2 + correções do rebase + feature `pgo` (`scripts/pgo.sh`).
   - Os PRs #1557, #1230, #590, #2389, #2378, #1774 e #655 já vêm da v1.2.5. O #484 saiu (revertido no upstream).

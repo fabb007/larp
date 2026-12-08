@@ -131,7 +131,23 @@ switch ($Test) {
     }
     # Step 2: the exe built from those counters.
     'pgo'      { $exeFile = 'larp-v1.2.6-pgo.exe' }
-    default    { throw "not a test: $Test (base, espera0, rtoff, piso1990, fsrfg, dlssfg, fg2, fg3, mvfg, semprio, dedup, tracy, free, semreverb, v126, v126semreverb, pgotreino, pgo)" }
+    # GPU A/B (08/12 night): the card works ~60 ms a frame (Tracy card zones), so each of these takes one cost off it.
+    # DLSS ultra performance: render 640x368 instead of 960x544 (performance).
+    'ultraperf' { $env:LARP_UPSCALER_SCALE = 'ultra performance' }
+    # NIS sharpening off (0.6 ms a frame on the card at 0.9).
+    'semnis'   { $env:LARP_SHARPENING = 'off' }
+    # Reflex boost: holds the card at its highest clock.
+    'boost'    { $env:LARP_REFLEX = 'boost' }
+    # Measurement only: the card's time by what ran, behind each frame line in the log.
+    'cardtimes' { $env:LARP_CARD_TIMES = '1' }
+    # v126 + larpcity main of 08/12 (#3986 stage sweep, #3951 DirectStorage, #2586 shadows, #2206 blobs, #3251 SSR).
+    # First run translates the shaders again (#2586/#3251 change the translator) and remakes the static-sampler blobs (#2206).
+    'v126b'    { $exeFile = 'larp-v1.2.6-perf2.exe' }
+    # The title's compute queues on the graphics host queue (one host queue).
+    'umafila'  { $env:LARP_ONE_QUEUE = '1' }
+    # The skip of untouched title lists (#1230) off.
+    'semskip'  { $env:LARP_OPT_SKIP_UNTOUCHED_LISTS = '0' }
+    default    { throw "not a test: $Test (base, espera0, rtoff, piso1990, fsrfg, dlssfg, fg2, fg3, mvfg, semprio, dedup, tracy, free, semreverb, v126, v126semreverb, pgotreino, pgo, ultraperf, semnis, boost, cardtimes, v126b, umafila, semskip)" }
 }
 
 $logs = Join-Path $here 'logs'
