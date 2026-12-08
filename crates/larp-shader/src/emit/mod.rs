@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -187,7 +187,9 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 128 coalescing contiguous raw SRV loads
+///   and cooperative wave scans, 256 raw SRV load reuse across write-free
+///   dominated blocks.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -196,8 +198,9 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `LARP_SHADER_OPT`'s value; when it is unset or unreadable, every pass
+/// but the two #3145 added (`WIDE`, `DOM_LOADS`), which are asked for by
+/// name (`LARP_SHADER_OPT=511`) until an A/B on the card keeps them.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -205,8 +208,11 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(DEFAULT_OPT, |n| n & bitcode::opt::ALL)
 }
+
+/// The passes when `LARP_SHADER_OPT` is unset.
+const DEFAULT_OPT: u32 = bitcode::opt::ALL & !(bitcode::opt::WIDE | bitcode::opt::DOM_LOADS);
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
