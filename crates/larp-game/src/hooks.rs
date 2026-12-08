@@ -2303,6 +2303,8 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
     /// Each copy loads its block field from the system part and stores to
     /// its global (the vehicle bias calls its setter); the fields are the
     /// layer's settings keys.
