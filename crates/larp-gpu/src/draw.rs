@@ -426,6 +426,9 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Profiling builds ([`pso_stat`]): why `host_pipeline` was last
+    /// forgotten and what it held then.
+    pso_lost: (u8, usize),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -1800,6 +1803,47 @@ fn count_drawn() {
     DRAWN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Profiling builds only (`larp_tracy::ON`): how often [`State::bind`]
+/// sets the host pipeline, and why. A set after the pipeline was forgotten
+/// (`LOST_*`) that names the pipeline the list had before is one the host
+/// list may not have needed; plotted per frame by `crate::host`.
+pub(crate) mod pso_stat {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) const LOST_LIST: u8 = 0;
+    pub(crate) const LOST_SET_AGAIN: u8 = 1;
+    pub(crate) const LOST_COMPUTE: u8 = 2;
+    pub(crate) const LOST_CLAMP: u8 = 3;
+
+    /// 0 binds, 1 pipeline kept, 2 pipeline changed, 3..7 set after a loss
+    /// by `LOST_*`, 7..11 of those, the same pipeline as before the loss.
+    pub(crate) const N: usize = 11;
+    static C: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    #[inline]
+    pub(crate) fn bind(had: usize, now: usize, (why, before): (u8, usize)) {
+        let add = |i: usize| {
+            C[i].fetch_add(1, Ordering::Relaxed);
+        };
+        add(0);
+        if had == now {
+            add(1);
+        } else if had != 0 {
+            add(2);
+        } else {
+            let why = usize::from(why.min(3));
+            add(3 + why);
+            if before == now {
+                add(7 + why);
+            }
+        }
+    }
+
+    pub(crate) fn read() -> [u64; N] {
+        std::array::from_fn(|i| C[i].load(Ordering::Relaxed))
+    }
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -3001,6 +3045,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            pso_lost,
             host_roots,
             sent: _,
             host_heaps,
@@ -3081,6 +3126,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        *pso_lost = (pso_stat::LOST_LIST, *host_pipeline);
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -3637,6 +3683,7 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
+        self.pso_lost = (pso_stat::LOST_COMPUTE, self.host_pipeline);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.invalidate_roots_bp(1);
@@ -3672,6 +3719,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.pso_lost = (pso_stat::LOST_SET_AGAIN, self.host_pipeline);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4118,6 +4166,9 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         let pso_raw = p.pso.as_raw() as usize;
         let fast_bind = mode.fast_bind;
+        if larp_tracy::ON {
+            pso_stat::bind(self.host_pipeline, pso_raw, self.pso_lost);
+        }
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
@@ -8074,6 +8125,7 @@ impl State {
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
             if !unclamped || checked {
+                self.pso_lost = (pso_stat::LOST_CLAMP, self.host_pipeline);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.invalidate_roots_bp(1);

@@ -15267,6 +15267,7 @@ struct Presenter {
 struct Plots {
     at: Option<std::time::Instant>,
     last: [u64; PLOTTED],
+    pso: [u64; crate::draw::pso_stat::N],
 }
 
 /// [`Plots::read`]'s figures, and those of them the one-second lines take.
@@ -15277,7 +15278,7 @@ const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Plots { at: None, last: Plots::read() }
+        Plots { at: None, last: Plots::read(), pso: crate::draw::pso_stat::read() }
     }
 
     fn read() -> [u64; PLOTTED] {
@@ -15322,6 +15323,23 @@ impl Plots {
             larp_tracy::plot!("frame ms", (at - before).as_secs_f64() * 1e3);
         }
         larp_tracy::plot!("draws", d[0]);
+        {
+            let now = crate::draw::pso_stat::read();
+            let p: [f64; crate::draw::pso_stat::N] =
+                std::array::from_fn(|i| now[i].saturating_sub(self.pso[i]) as f64);
+            self.pso = now;
+            larp_tracy::plot!("pso: binds", p[0]);
+            larp_tracy::plot!("pso: kept", p[1]);
+            larp_tracy::plot!("pso: changed", p[2]);
+            larp_tracy::plot!("pso: set after list reset", p[3]);
+            larp_tracy::plot!("pso: set after set_again", p[4]);
+            larp_tracy::plot!("pso: set after compute lost", p[5]);
+            larp_tracy::plot!("pso: set after indirect clamp", p[6]);
+            larp_tracy::plot!("pso: same after list reset", p[7]);
+            larp_tracy::plot!("pso: same after set_again", p[8]);
+            larp_tracy::plot!("pso: same after compute lost", p[9]);
+            larp_tracy::plot!("pso: same after indirect clamp", p[10]);
+        }
         larp_tracy::plot!("dispatches", d[1]);
         larp_tracy::plot!("draws dropped", d[2]);
         larp_tracy::plot!("pipelines being made", crate::pipeline::making() as f64);
