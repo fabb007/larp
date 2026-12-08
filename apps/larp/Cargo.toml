@@ -44,6 +44,11 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# The training build of profile-guided optimization (`scripts/pgo.sh`, built
+# with `-Cprofile-generate`): the counters go to their file every 20 s,
+# since the game is closed from outside and the runtime writes them only at
+# a normal exit. Never in a release build.
+pgo = []
 
 [lints]
 workspace = true
