@@ -212,7 +212,30 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Feature `pgo`: writes the profile counters every 20 s (see the feature
+/// in `Cargo.toml`). The file is `LLVM_PROFILE_FILE` (`%p` for the process
+/// id), else `default_<id>.profraw` in the current folder.
+#[cfg(feature = "pgo")]
+fn write_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    std::thread::Builder::new()
+        .name("larp-pgo".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                // SAFETY: the profile runtime's own call, linked in by
+                // `-Cprofile-generate`; it takes no arguments.
+                unsafe { __llvm_profile_write_file() };
+            }
+        })
+        .ok();
+}
+
 fn main() -> Result<()> {
+    #[cfg(feature = "pgo")]
+    write_profile();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
