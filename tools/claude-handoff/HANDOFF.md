@@ -4,6 +4,11 @@ Este arquivo resume o trabalho feito numa conversa do claude.ai. Leia antes de c
 - `v126.md`: a build nova sobre a v1.2.6-rc.2;
 - `pesquisa-0812.md`: os forks novos e a PGO.
 
+## 09/12, 00h40: v126b, umafila, semskip (Claude Code; ver diario\2026-12-09.md)
+- **v126b: 12,3 FPS (empate com o v1.2.4), mas a partida caiu com device removed (0x887A0005) depois de ~7 min. Não promover.** Repetir com `LARP_D3D12_DRED=1`.
+- `umafila` 12,8 (+0,7, ganho pequeno), `semskip` 12,6 (empate). Referência: `boost`/`cardtimes` ~12,1.
+- CI do fork: `host::meter_tests::a_debug_second_leaves_the_host_uncreated` falha na branch v126.
+
 ## 08/12, 23h: testes de GPU e contador de PSO (Claude Code; detalhes no diário)
 - **Referência mudou:** os 15 FPS de 07/12 eram com `crowd_density=50%` e `traffic_density=50%`. Com multidão e trânsito no padrão, o `larp.exe` dá **~12 FPS reais**, e a GPU fica em 99-100%. Hoje o limite é a placa.
 - `ultraperf` deu +2 FPS e `semnis` +1, ambos com poucas amostras. `v126` e `v126semreverb` empatam com o v1.2.4.
