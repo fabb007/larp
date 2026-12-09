@@ -86,7 +86,15 @@
 //! release ends: a loan is decided against the very ceiling the budget was
 //! just held to, and the title gets its lock back with the budget held to the
 //! last look read. A look that comes between two hand-outs or releases is
-//! taken at the next. With no figures of the card nothing is lent and
+//! taken at the next. A map is one hand-out: its whole estimate is admitted
+//! against the ceiling as it starts, and its blocks are not asked about
+//! again. A look that takes room while its chunks are handed out holds the
+//! budget as the map ends, so the most the use then stands past what that
+//! look left is the map's own size: its blocks, and the small pages it made
+//! under the budget. A new small page that finds the budget reached asks
+//! again, against the ceiling as it is then. Deciding block by block would
+//! refuse halfway, and roll back, a map the title waits on in the very pause
+//! the loan is for. With no figures of the card nothing is lent and
 //! nothing held. A map refused after its loans (a
 //! later chunk that finds no room, the arena not open) takes them back
 //! ([`Locked::unlend`]): only what is handed out stays lent. Once the pause
@@ -1439,6 +1447,11 @@ fn backoff_refusal(kind: RefusalKind) {
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
 ///
+/// In the title's streaming pause the map is decided as a whole as it
+/// starts ([`Locked::lend`]): a look that lowers the card's room while its
+/// chunks are handed out holds the budget as it ends, so the map stands past
+/// that room by at most its own size (the module's "The loan").
+///
 /// # Safety
 /// `map` is the title's resource map (`virtual_count` at +0,
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
@@ -1497,6 +1510,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     };
     let mut done = 0;
     for i in 0..count {
+        #[cfg(test)]
+        tests::at_chunk(i);
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
@@ -2759,6 +2774,37 @@ mod tests {
         AT_LEND.with(|a| a.borrow_mut().take()).is_some()
     }
 
+    thread_local! {
+        /// What a test does as a map's chunk of this index is handed out,
+        /// once: a look at the card in the middle of a map.
+        static AT_CHUNK: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// As a map's chunk `i` is handed out: what a test set for it
+    /// ([`AT_CHUNK`]).
+    pub(super) fn at_chunk(i: usize) {
+        let f = AT_CHUNK.with(|a| {
+            let mut a = a.borrow_mut();
+            if a.as_ref().is_some_and(|(n, _)| *n == i) { a.take().map(|(_, f)| f) } else { None }
+        });
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// `f` runs as chunk `i` of the next map that has one is handed out, and
+    /// only then.
+    fn at_next_chunk(i: usize, f: impl FnOnce() + 'static) {
+        AT_CHUNK.with(|a| *a.borrow_mut() = Some((i, Box::new(f))));
+    }
+
+    /// Takes back what no chunk ran ([`at_next_chunk`]); whether there was
+    /// any.
+    fn unarm_chunk() -> bool {
+        AT_CHUNK.with(|a| a.borrow_mut().take()).is_some()
+    }
+
     /// Installs the title of statics (once), holds the tests that use it
     /// one at a time, and sets its pool at `used` of a budget lowered to
     /// `lowered` from 3977 MB, out of any pause, with nothing lent, and a
@@ -2787,6 +2833,7 @@ mod tests {
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         unarm_lend();
+        unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));
         serial
     }
@@ -3156,6 +3203,98 @@ mod tests {
         assert_eq!(CEILING.load(Relaxed), 1800 * MIB);
         assert_eq!(T_BUDGET.load(Relaxed), 1800 * MIB);
         assert_eq!(LOANS.load(Relaxed), 0);
+    }
+
+    /// Second pass on 8b8fe71 (#2203): a look that takes the card's room
+    /// while a map's chunks are handed out. A map is one hand-out, admitted
+    /// whole as it starts, so its blocks are not asked about again: it goes
+    /// in, and the use stands past what the look left by the map's own size
+    /// at most (here all of it: three blocks of two pages, lent for). The
+    /// map's last settle takes the look: the budget is held at the use, and
+    /// the next hand-out is refused.
+    #[test]
+    fn a_look_during_a_map_leaves_it_its_blocks_and_holds_the_next_hand_out() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(0, 4 * page);
+        // SAFETY: a new reservation, the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, 16));
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(8 * page));
+
+        // Six pages, past the budget of four: lent for, up to the ceiling of
+        // eight; the look comes as the second block is handed out.
+        let mut map = map_of(&[2 * page, 2 * page, 2 * page]);
+        at_next_chunk(1, || crate::cardmem::set_room(Some(0)));
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        assert!(!unarm_chunk(), "the look came as the second block was handed out");
+        assert_eq!(LOANS.load(Relaxed), 1);
+        assert_eq!(T_USED.load(Relaxed), 6 * page, "the map went in whole");
+        assert_eq!(CEILING.load(Relaxed), 6 * page, "no room left by the look: the ceiling stands at the use");
+        assert_eq!(T_BUDGET.load(Relaxed), 6 * page, "held at the use as the map ended");
+
+        let mut next = map_of(&[page]);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(next.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 6 * page);
+        assert_eq!(LOANS.load(Relaxed), 1);
+
+        // SAFETY: as above.
+        unsafe { free_map(map.as_mut_ptr()) };
+        *state() = None;
+        // SAFETY: the test's reservation; nothing in it is handed out now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The small pages' side of the same: a new small page that finds the
+    /// budget reached asks again, against the ceiling as it is then. With
+    /// room for a third page, a map of three chunks of 36 KiB (an estimate of
+    /// two pages, three new pages in fact) goes in with a loan for its third
+    /// page. In a new pause with the same room, a look that takes it all as
+    /// the last chunk is handed out lowers the ceiling to the use: the third
+    /// page is refused, and the map with it.
+    #[test]
+    fn a_new_small_page_after_a_look_during_a_map_asks_again_and_is_refused_past_it() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(0, 2 * page);
+        // SAFETY: a new reservation, the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, 8));
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(3 * page));
+
+        let mut map = map_of(&[36 << 10, 36 << 10, 36 << 10]);
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 3 * page);
+        assert_eq!(LOANS.load(Relaxed), 1, "lent for the third page");
+        // SAFETY: as above.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(T_USED.load(Relaxed), 0);
+
+        T_PAUSE.store(0, Relaxed);
+        Locked::take().settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2 * page);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(3 * page));
+        at_next_chunk(2, || crate::cardmem::set_room(Some(0)));
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert!(!unarm_chunk(), "the look came as the last chunk was handed out");
+        assert_eq!(T_USED.load(Relaxed), 0, "the two pages made went back with the map");
+        assert_eq!(LOANS.load(Relaxed), 1, "nothing lent for it");
+        assert_eq!(CEILING.load(Relaxed), 2 * page, "the use as the third page asked, with no room");
+        assert_eq!(T_BUDGET.load(Relaxed), 2 * page);
+        assert!(state().as_ref().is_some_and(|s| s.small.is_empty()));
+
+        *state() = None;
+        // SAFETY: the test's reservation; nothing in it is handed out now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A small generator for the walk below: xorshift64*, from a seed other
