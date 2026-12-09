@@ -411,7 +411,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // they take their heap's priority, which is theirs (high) unless
         // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
         if crate::residency::alias_pool() {
-            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+            let prio = if flags[n] == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES || flags[n] == D3D12_HEAP_FLAG_NONE {
+                crate::residency::Priority::Critical
+            } else {
+                crate::residency::Priority::Elevated
+            };
+            crate::residency::set_heap(&host.device, &heap, prio);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;

@@ -159,6 +159,8 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
+static OVER_SYSTEM_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn look() -> (Option<Figures>, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
@@ -179,8 +181,21 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        if f.used > f.system {
+            OVER_SYSTEM_BUDGET.store(true, Relaxed);
+        } else if f.used.saturating_add(128 << 20) <= f.system && OVER_SYSTEM_BUDGET.swap(false, Relaxed) {
+            let restored = crate::heaps::repromote_card_heaps(&host.device);
+            tracing::info!(
+                restored,
+                used_mb = f.used >> 20,
+                system_mb = f.system >> 20,
+                "card memory: repromoted card heaps back to VRAM after pressure eased"
+            );
+        }
     }
     (l.figures, l.heaps)
 }
