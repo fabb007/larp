@@ -276,9 +276,19 @@ fn make_ready() -> Option<Ready> {
         CountsHeap::DeviceLocal => unreachable!(),
     };
     #[cfg(not(feature = "diagnostics"))]
-    let counts = match counts_heap_for(false) {
-        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
-        CountsHeap::CpuShared => unreachable!(),
+    // `LARP_RT_COUNTS=host`: the counts where they were before #2335 (CPU
+    // memory the card writes over the bus), for an A/B on the card.
+    let counts = if std::env::var("LARP_RT_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("host")) {
+        tracing::info!("host ray tracing: the counts in CPU memory (LARP_RT_COUNTS=host)");
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+        counts
+    } else {
+        match counts_heap_for(false) {
+            CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+            CountsHeap::CpuShared => unreachable!(),
+        }
     };
     crate::host::name(&counts, || "host ray tracing counts".into());
     let empty = make_empty(host, &device)?;
