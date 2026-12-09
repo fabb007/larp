@@ -4,6 +4,18 @@ Este arquivo resume o trabalho feito numa conversa do claude.ai. Leia antes de c
 - `v126.md`: a build nova sobre a v1.2.6-rc.2;
 - `pesquisa-0812.md`: os forks novos e a PGO.
 
+## 09/12, 00h40: v126b, umafila, semskip (Claude Code; ver diario\2026-12-09.md)
+- **v126b: 12,3 FPS (empate com o v1.2.4), mas a partida caiu com device removed (0x887A0005) depois de ~7 min. Não promover.** Repetir com `LARP_D3D12_DRED=1`.
+- `umafila` 12,8 (+0,7, ganho pequeno), `semskip` 12,6 (empate). Referência: `boost`/`cardtimes` ~12,1.
+- CI do fork: `host::meter_tests::a_debug_second_leaves_the_host_uncreated` falha na branch v126.
+
+## 08/12, 23h: testes de GPU e contador de PSO (Claude Code; detalhes no diário)
+- **Referência mudou:** os 15 FPS de 07/12 eram com `crowd_density=50%` e `traffic_density=50%`. Com multidão e trânsito no padrão, o `larp.exe` dá **~12 FPS reais**, e a GPU fica em 99-100%. Hoje o limite é a placa.
+- `ultraperf` deu +2 FPS e `semnis` +1, ambos com poucas amostras. `v126` e `v126semreverb` empatam com o v1.2.4.
+- Faltam `series-s` (de hoje), `v126b` (aquecer antes), `umafila` e `semskip`.
+- Contador de PSO: ~3,4 mil trocas reais por quadro, 5,2 mil puladas (`kept`) e **~0 desnecessárias** ("same after" 0,1/quadro). Cortar SetPipelineState redundante não rende nada; o alvo de CPU é `stage_lists` no `bind`.
+- Ferramenta de análise: `tools/claude-handoff/tracy-critexp/` (exporta zonas, trocas de contexto, plots e zonas da placa).
+
 ## 08/12, 20h: upstream main na v126 (o mais recente)
 - `perf/6gb-16gb-v126` agora = v1.2.6-rc.2 + os nossos commits + **merge de larpcity main** de 08/12 (#3986, #3951, #2586, #2206, #3251, #3901, #3565, #3864) + `bc926c2` (italiano das chaves dos sliders, para o teste de i18n).
 - Merge sem conflitos de texto. O port do #424 (`quick_keeping`/`take_quicked`) segue o mesmo protocolo de entrada da varredura nova do #3986.
