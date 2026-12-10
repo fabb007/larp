@@ -278,6 +278,9 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// excess to the PC's memory, which is slower but does not stop the title.
 const AUTO_STREAM_FLOOR: u64 = (2500 << 20) & !0xFFFF;
 
+/// #5690's name for the floor (our 2500 MB, measured on this card, stays).
+const AUTO_FLOOR: u64 = AUTO_STREAM_FLOOR;
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -1754,7 +1757,23 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.

@@ -85,6 +85,12 @@ pub(crate) fn block_bytes() -> u64 {
     })
 }
 
+/// #5690's name for the pools' heap size ([`block_bytes`]: 16 MiB on cards
+/// of 6 GiB or less, kept from #4574).
+pub(crate) fn block() -> u64 {
+    block_bytes()
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
