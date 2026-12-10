@@ -161,6 +161,9 @@ struct Heap {
     heap: ID3D12Heap,
     size: u64,
     free: Free,
+    /// When a card heap was left with every piece free (ms, `host::now_ms`);
+    /// `None` while a piece is in use ([`trim_idle_card_spare`]).
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -287,6 +290,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -334,6 +338,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         size,
         free: Free::first_taken(size, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -479,6 +484,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if kind == Kind::Card as usize && h.empty() {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -486,13 +494,68 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    release(kind, released);
+}
+
+/// A heap taken off its pool, released outside the pools' lock: counted, and
+/// its memory the host's again.
+fn release(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// How long the card's spare heap stays empty before [`trim_idle_card_spare`]
+/// may release it: buffers made and let go every frame keep reusing it.
+const SPARE_IDLE_MS: u64 = 5_000;
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Whether [`trim_idle_card_spare`] runs: on unless `LARP_SPARE_TRIM=0`
+/// (clancy-larp's `CLANCY_SPARE_TRIM`, from VODKA; on an 8 GB card's limits
+/// with sized texture heaps it cut the card's use by ~150 MB).
+fn spare_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SPARE_TRIM").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "placed buffers: the idle spare card heap released while the card is at its target (LARP_SPARE_TRIM)");
+        on
+    })
+}
+
+/// Spare card heaps [`trim_idle_card_spare`] released.
+static SPARES_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// While the card's memory in use is at the layer's target or past it, the
+/// spare card heap kept empty for the next buffers ("Heaps go back") is
+/// released once it has stayed empty for [`SPARE_IDLE_MS`]: on a small card
+/// that heap is memory the textures want. Under the pools' lock, so an
+/// allocation racing it either takes the heap (and clears its age) or makes
+/// another. From the host's sweep.
+pub(crate) fn trim_idle_card_spare() {
+    if !spare_trim_on() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let kind = Kind::Card as usize;
+    let released = {
+        let mut pools = pools();
+        pools[kind]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    if released.is_some() {
+        let n = SPARES_TRIMMED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(trimmed = n, "placed buffers: an idle spare card heap released (LARP_SPARE_TRIM)");
+    }
+    release(kind, released);
 }
 
 /// Re-promotes live card-local buffer heaps back into VRAM after a temporary
