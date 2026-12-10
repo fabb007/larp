@@ -1454,12 +1454,18 @@ fn backoff_refusal(kind: RefusalKind) {
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
     // SAFETY: by the contract.
-    let done = unsafe { alloc_map_locked(&t, map) };
+    let (done, backoff) = unsafe { alloc_map_locked(&t, map) };
     // However the hand-out ended, the title gets its lock back with the
     // budget settled by the pause and the card's room as they are now: a
     // look or a change of the pause that came while it ran, or loans taken
     // back, are not left to the next hand-out or release (review on #2203).
     t.settle();
+    // A refused map's backoff (#3746) waits with the title's lock let go, so
+    // a release can free what it waits for (merge of #3746 and #2203).
+    drop(t);
+    if let Some(kind) = backoff {
+        backoff_refusal(kind);
+    }
     done
 }
 
@@ -1467,7 +1473,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
 ///
 /// # Safety
 /// As [`alloc_map`].
-unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
+unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> (bool, Option<RefusalKind>) {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -1493,15 +1499,14 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
-        drop(t);
-        backoff_refusal(RefusalKind::Budget);
-        return false;
+        // The backoff waits once the title's lock is let go ([`alloc_map`]).
+        return (false, Some(RefusalKind::Budget));
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
+        return (false, None);
     };
     let mut done = 0;
     for i in 0..count {
@@ -1540,9 +1545,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         t.unlend(before);
         add(REFUSED_MAPS, 1);
         drop(g);
-        drop(t);
-        backoff_refusal(refusal_kind);
-        return false;
+        return (false, Some(refusal_kind));
     }
     for i in 0..count {
         let s = size(i);
@@ -1559,9 +1562,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
     drop(g);
-    drop(t);
     reset_refusal_spin();
-    true
+    (true, None)
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -2184,6 +2186,7 @@ mod tests {
     static TEST_BUDGET: AtomicU64 = AtomicU64::new(0);
     static TEST_STARVED: AtomicU8 = AtomicU8::new(0);
     static TEST_PEAK: AtomicU64 = AtomicU64::new(0);
+    static TEST_PAUSE: AtomicU8 = AtomicU8::new(0);
     static TEST_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
 
     extern "system" fn test_lock(addr: usize) {
@@ -2222,6 +2225,7 @@ mod tests {
                     starved: TEST_STARVED.as_ptr() as usize,
                     peak: TEST_PEAK.as_ptr() as usize,
                     categories: TEST_CATEGORIES[0].as_ptr() as usize,
+                    pause: TEST_PAUSE.as_ptr() as usize,
                 },
                 |_, _| false,
                 None,
