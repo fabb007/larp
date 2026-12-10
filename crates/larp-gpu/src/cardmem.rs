@@ -798,6 +798,7 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
 
     use std::sync::atomic::AtomicBool;
 
