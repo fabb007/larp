@@ -2681,6 +2681,8 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
     const MIB: u64 = 1 << 20;
 
     #[test]
