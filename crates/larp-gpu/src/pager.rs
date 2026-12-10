@@ -1440,7 +1440,21 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 }
 
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if backoff_on() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    }
+}
+
+/// Whether a refused map backs off (#3746): on unless `LARP_PAGER_BACKOFF=0`.
+/// The A/B for a slower first look at streamed things (phone, map) seen on a
+/// 6 GB card with the pool always full (10/12).
+fn backoff_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PAGER_BACKOFF").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "streamed memory: a refused map waits for a release before it asks again (LARP_PAGER_BACKOFF)");
+        on
+    })
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
