@@ -10,12 +10,6 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".larp-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
-    // crates/larp-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -44,16 +38,6 @@ pub enum PolicyError {
 /// it returns is a documented residual race.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
-
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
@@ -223,6 +207,33 @@ mod tests {
             ensure_outside_repo(&path).is_ok(),
             "expected non-existing outside path with `..` to be allowed: {path:?}"
         );
+    }
+
+    /// The tree this crate is built from is refused by its marker, as it
+    /// was when its path was compiled in.
+    #[test]
+    fn rejects_the_tree_it_is_built_from() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        assert!(root.join(ROOT_MARKER).is_file(), "the source tree has its marker");
+        for inside in [root.join("target").join("cache"), root.join("crates").join("larp-core").join("out")] {
+            match ensure_outside_repo(&inside) {
+                Err(PolicyError::InsideRepo { root: found, .. }) => {
+                    assert_eq!(found, std::fs::canonicalize(&root).expect("the source tree"));
+                }
+                other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// No absolute source path is compiled into the library: only tests
+    /// may name `CARGO_MANIFEST_DIR`.
+    #[test]
+    fn no_source_path_is_compiled_in_outside_tests() {
+        let needle = concat!("env!(\"CARGO_", "MANIFEST_DIR\")");
+        for (name, text) in [("policy.rs", include_str!("policy.rs")), ("config.rs", include_str!("config.rs"))] {
+            let code = text.split("#[cfg(test)]").next().expect("the part before the tests");
+            assert!(!code.contains(needle), "{name} compiles the source path in");
+        }
     }
 
     #[test]
