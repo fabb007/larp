@@ -1123,7 +1123,7 @@ impl State {
         // At or past it: a budget stepping back from a loan stands at the
         // use, never under it ([`repaid`]), but no small page may take the
         // use past it.
-        let limit = budget_limit_for(PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed));
+        let limit = budget_limit_for(asked, t.budget(), NATIVE_BUDGET.load(Relaxed));
         if t.used().saturating_add(PAGE as u64) > limit && !t.lend(PAGE as u64) {
             refuse(REFUSED_BUDGET, asked);
             return None;
